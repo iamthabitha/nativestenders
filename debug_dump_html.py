@@ -1,19 +1,28 @@
-"""One-off: fetch the full HTML of the 8 confirmed external tender pages and
-save each to debug_artifacts/ for inspection (uploaded as a workflow
-artifact by .github/workflows/debug.yml when that directory exists after
-the script runs). Used to study each site's real structure before writing
-its scraper module.
+"""One-off: fetch each of the 8 confirmed external tender pages and print
+their actual tender/document links (not raw HTML) to stdout, so the real
+list structure can be read straight from the GitHub Actions job log.
+(Artifact upload/download is blocked by this session's egress proxy -- a
+different storage domain than the one allowed -- so printing to the log,
+already a proven-working path, replaces it.)
+
+For each page, prints:
+  - every <a> tag whose href looks like a document (.pdf/.doc/.docx/.xlsx)
+    or whose link text contains a tender-ish word (tender/bid/rfq/rfp/scm)
+  - the nearest enclosing row/list-item's visible text, to show what
+    metadata (reference number, closing date, title) sits next to each link
 
 Usage: python debug_dump_html.py
 """
 from __future__ import annotations
 
-import os
 import re
 
 import requests
+from bs4 import BeautifulSoup
 
 REQUEST_TIMEOUT_SECONDS = 45
+DOC_EXTENSIONS = (".pdf", ".doc", ".docx", ".xlsx", ".xls")
+TEXT_HINTS = ("tender", "bid", "rfq", "rfp", "scm", "quotation", "advert")
 
 PAGES: list[tuple[str, str]] = [
     ("itac", "https://itac.org.za/tenders/"),
@@ -27,12 +36,26 @@ PAGES: list[tuple[str, str]] = [
 ]
 
 
-def main() -> None:
-    out_dir = "debug_artifacts"
-    os.makedirs(out_dir, exist_ok=True)
+def _row_text(tag) -> str:
+    """Walk up a couple of ancestors to find a reasonably-sized block of
+    visible text around this link -- usually the table row / list item /
+    card that holds the title, reference number, and closing date."""
+    node = tag
+    for _ in range(4):
+        if node.parent is None:
+            break
+        node = node.parent
+        text = " ".join(node.get_text(" ", strip=True).split())
+        if 20 < len(text) < 400:
+            return text
+    text = " ".join(tag.get_text(" ", strip=True).split())
+    return text or "(no text)"
 
+
+def main() -> None:
     for name, url in PAGES:
-        print(f"Fetching {name}: {url}")
+        print("=" * 70)
+        print(f"{name}: {url}")
         try:
             response = requests.get(
                 url,
@@ -44,18 +67,32 @@ def main() -> None:
             print(f"  FAILED: {exc}")
             continue
 
-        path = os.path.join(out_dir, f"{name}.html")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(response.text)
-        print(f"  Saved {len(response.text)} chars to {path}")
+        soup = BeautifulSoup(response.text, "html.parser")
+        links = soup.find_all("a", href=True)
+        print(f"  Total <a> tags: {len(links)}")
 
-        # Also save a lightly-trimmed version (scripts/styles stripped) to
-        # make manual inspection easier without an extra parsing step.
-        trimmed = re.sub(r"<script.*?</script>", "", response.text, flags=re.DOTALL | re.IGNORECASE)
-        trimmed = re.sub(r"<style.*?</style>", "", trimmed, flags=re.DOTALL | re.IGNORECASE)
-        trimmed_path = os.path.join(out_dir, f"{name}_trimmed.html")
-        with open(trimmed_path, "w", encoding="utf-8") as f:
-            f.write(trimmed)
+        matches = []
+        seen_hrefs = set()
+        for link in links:
+            href = link["href"]
+            text = link.get_text(" ", strip=True)
+            href_lower = href.lower()
+            text_lower = text.lower()
+            is_doc = href_lower.endswith(DOC_EXTENSIONS)
+            has_hint = any(h in text_lower or h in href_lower for h in TEXT_HINTS)
+            if (is_doc or has_hint) and href not in seen_hrefs:
+                seen_hrefs.add(href)
+                matches.append((href, text, _row_text(link)))
+
+        print(f"  Matching tender/document links: {len(matches)}")
+        for href, text, context in matches[:40]:
+            print(f"    HREF: {href}")
+            print(f"    LINK TEXT: {text!r}")
+            print(f"    ROW CONTEXT: {context!r}")
+            print("    ---")
+
+        if len(matches) > 40:
+            print(f"    ... and {len(matches) - 40} more (truncated)")
 
 
 if __name__ == "__main__":
