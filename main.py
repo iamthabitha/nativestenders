@@ -13,8 +13,9 @@ from config import load_settings
 from filters import matches_keywords
 from notifier import TenderEvent, build_body, build_subject, send_email
 from ocds_client import fetch_releases
-from parser import parse_release
+from parser import TenderRecord, parse_release
 from pdf_scan import find_briefing_mentions
+from scrapers import ALL_SCRAPERS
 from storage import TenderStore
 
 logging.basicConfig(
@@ -24,19 +25,40 @@ logging.basicConfig(
 logger = logging.getLogger("main")
 
 
+def _fetch_all_tenders(settings) -> list[TenderRecord]:
+    tenders: list[TenderRecord] = []
+
+    releases = list(fetch_releases(settings.ocds_api_base, settings.lookback_days))
+    logger.info("Fetched %d release(s) from the central eTenders OCDS feed", len(releases))
+    for release in releases:
+        tender = parse_release(release)
+        if tender is not None:
+            tenders.append(tender)
+
+    for source_name, fetch_fn in ALL_SCRAPERS:
+        try:
+            scraped = fetch_fn()
+        except Exception:
+            logger.exception(
+                "Scraper %r failed entirely -- skipping it this run, other "
+                "sources are unaffected",
+                source_name,
+            )
+            continue
+        tenders.extend(scraped)
+
+    return tenders
+
+
 def run() -> int:
     settings = load_settings()
     store = TenderStore(settings.db_path)
 
-    releases = list(fetch_releases(settings.ocds_api_base, settings.lookback_days))
-    logger.info("Fetched %d release(s) in the lookback window", len(releases))
+    tenders = _fetch_all_tenders(settings)
+    logger.info("%d tender(s) total across all sources", len(tenders))
 
     events: list[TenderEvent] = []
-    for release in releases:
-        tender = parse_release(release)
-        if tender is None:
-            continue
-
+    for tender in tenders:
         matched = matches_keywords(tender, settings.keywords)
         if not matched:
             continue

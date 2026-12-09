@@ -1,7 +1,9 @@
 # tender-alert-bot
 
 Emails you when a new (or changed) tender/RFQ/bid matching your keywords
-appears on South Africa's National Treasury eTenders portal.
+appears on South Africa's National Treasury eTenders portal **or** on one
+of 8 government/SOE sites that run their own separate tender page outside
+that central system (see "External site scrapers" below).
 
 Keywords out of the box: `newspaper`, `advertising`, `print media`, `media buy`, `media agency`, `radio station`, `radio slots`, `billboard`.
 (Deliberately excludes `advertisement` -- South African government tenders use
@@ -10,10 +12,10 @@ word alone floods matches with irrelevant tenders.)
 
 ## How it works
 
-Rather than scraping the public website's HTML (fragile — breaks every time
-the site is redesigned), this uses National Treasury's own **public OCDS
-API** (Open Contracting Data Standard), which publishes every tender as
-structured JSON:
+For the central system, this uses National Treasury's own **public OCDS
+API** (Open Contracting Data Standard) rather than scraping the public
+website's HTML (fragile — breaks every time the site is redesigned). It
+publishes every tender as structured JSON:
 
 - API: `https://ocds-api.etenders.gov.za/api/OCDSReleases`
 - Docs / interactive schema: `https://ocds-api.etenders.gov.za/swagger/index.html`
@@ -145,6 +147,56 @@ If you'd rather not use GitHub Actions:
 - **Windows**: use Task Scheduler to run `python main.py` on an interval.
 - **Any always-on box**: a simple `while true; do python main.py; sleep 10800; done` works too, just keep it running (e.g. in `tmux`/`screen`, or as a systemd service).
 
+## External site scrapers
+
+National Treasury's central eTenders portal doesn't carry every tender in
+South Africa -- some national/provincial public entities run their own
+separate tender page instead. `main.py` queries the OCDS feed **and** every
+scraper in `scrapers/`, merging results before keyword matching, so
+everything downstream (dedup, the "new document added" check, the PDF
+briefing scan, the email) works identically regardless of source.
+
+Confirmed working (plain HTTP GET, no login wall, no JavaScript rendering)
+and currently scraped:
+
+- ITAC (`itac.org.za`), Gautrain Management Agency, SAHRA, SABC, National
+  Gambling Board, HSRC, NCR -- all static HTML, parsed by walking up from
+  each tender's document link to the nearest ancestor that actually adds
+  context (see `scrapers/base.py` -- deliberately not "take the longest
+  text in range", which was tested and found to merge sibling tenders
+  together once it over-walked to a shared ancestor).
+- Land Bank -- the page itself requires JavaScript (confirmed: the raw HTML
+  literally says so), so this tries the underlying SharePoint list's REST
+  API directly instead, using a list ID found in the page source. This is
+  a genuine long shot (many SharePoint deployments block anonymous REST
+  access even on an otherwise-public page) -- if it stops returning
+  anything, that's expected, not a bug to chase.
+
+Investigated and deliberately NOT included, with the reason:
+
+- **SANRAL, Telkom** -- actual tender publication is behind a login wall
+  (confirmed: fetching the tenders page redirects straight to a login
+  screen / the public page is policy text only).
+- **RTMC, IRBA** -- blocked outright (`HTTP 403`, bot/WAF protection).
+- **Coega** -- confirmed JavaScript-only SPA shell ("Loading Coega site...");
+  would need a headless browser (e.g. Playwright), a meaningfully bigger
+  lift than the sites above.
+- **PIC, Compensation Fund, UIF, SAA, SAPO, Armscor, PPRA, NERSA** -- no
+  public tenders page could be found at all.
+- **FIC** -- no separate page found, but its notices appear to already flow
+  through the central eTenders system, so nothing is likely missing.
+- **EDI Holdings** -- this entity was wound up around 2011 and no longer
+  exists.
+
+Adding a new site later: confirm with a plain `curl`/`requests.get` first
+(a 403, a login redirect, or a "please enable JavaScript" message in the
+response body means it doesn't belong here) before writing a
+`scrapers/<name>.py` -- most sites just need a `SiteConfig` with a
+`link_matches` predicate; `scrapers/base.py`'s generic engine handles the
+rest. `extract_labeled_field` additionally picks up explicit "Label:
+value" text when a site spells out fields plainly (Gautrain's "Compulsory
+Briefing Session:" is the current example).
+
 ## Project layout
 
 ```
@@ -154,6 +206,7 @@ parser.py        raw OCDS release -> flat TenderRecord
 filters.py       keyword matching
 storage.py       SQLite "have we alerted on this before?" memory
 pdf_scan.py      best-effort briefing/site-meeting extraction from tender PDFs
+scrapers/        external (non-OCDS) tender site scrapers -- see above
 notifier.py      builds + sends the email
 main.py          wires it all together — this is what you run/schedule
 inspect_api.py   one-off helper to sanity-check the live API schema
